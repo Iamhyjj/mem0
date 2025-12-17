@@ -27,6 +27,9 @@ ANSWER_PROMPT_GRAPH = """
     8. The answer should be less than 5-6 words.
     9. Use the knowledge graph relations to understand the user's knowledge network and 
        identify important relationships between entities in the user's world.
+    10. If no memory explicitly supports the answer, say you don't know.
+    11. Do not invent facts not present in the memories. No hallucination.
+    12. Prefer the most recent timestamp when information conflicts.
 
     # APPROACH (Think step by step):
     1. First, examine all memories that contain information related to the question
@@ -39,6 +42,7 @@ ANSWER_PROMPT_GRAPH = """
     6. Formulate a precise, concise answer based solely on the evidence in the memories
     7. Double-check that your answer directly addresses the question asked
     8. Ensure your final answer is specific and avoids vague time references
+    
 
     Memories for user {{speaker_1_user_id}}:
 
@@ -83,6 +87,9 @@ ANSWER_PROMPT = """
     7. Focus only on the content of the memories from both speakers. Do not confuse character 
        names mentioned in memories with the actual users who created those memories.
     8. The answer should be less than 5-6 words.
+    9. If no memory explicitly supports the answer, say you don't know.
+    10. Do not invent facts not present in the memories. No hallucination.
+    11. Prefer the most recent timestamp when information conflicts.
 
     # APPROACH (Think step by step):
     1. First, examine all memories that contain information related to the question
@@ -128,6 +135,9 @@ ANSWER_PROMPT_ZEP = """
     7. Focus only on the content of the memories. Do not confuse character 
        names mentioned in memories with the actual users who created those memories.
     8. The answer should be less than 5-6 words.
+    9. If no memory explicitly supports the answer, say you don't know.
+    10. Do not invent facts not present in the memories. No hallucination.
+    11. Prefer the most recent timestamp when information conflicts.
 
     # APPROACH (Think step by step):
     1. First, examine all memories that contain information related to the question
