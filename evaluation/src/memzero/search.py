@@ -10,81 +10,87 @@ from openai import OpenAI
 from prompts import ANSWER_PROMPT, ANSWER_PROMPT_GRAPH
 from tqdm import tqdm
 
-from mem0 import MemoryClient
+from mem0 import Memory
 
 load_dotenv()
 
 
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+MODEL = os.environ.get("MODEL")
+EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL")
+HISTORY_DB_PATH = os.environ.get("HISTORY_DB_PATH", "/app/history/history.db")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CHROMA_PATH = os.path.abspath(os.environ.get("CHROMA_PATH", os.path.join(BASE_DIR, "../chroma")))
+os.makedirs(CHROMA_PATH, exist_ok=True)
+CHROMA_COLLECTION = os.environ.get("CHROMA_COLLECTION", "memories")
+
+DEFAULT_CONFIG = {
+    "version": "v1.1",
+    "vector_store": {
+        "provider": "chroma",
+        "config": {
+            "path": CHROMA_PATH,
+            "collection_name": CHROMA_COLLECTION,
+        },
+    },
+    "graph_store": None,
+    "llm": {"provider": "openai", "config": {"api_key": OPENAI_API_KEY, "temperature": 0.2, "model": MODEL}},
+    "embedder": {"provider": "openai", "config": {"api_key": OPENAI_API_KEY, "model": EMBEDDING_MODEL}},
+    "history_db_path": HISTORY_DB_PATH,
+}
+
+
 class MemorySearch:
     def __init__(self, output_path="results.json", top_k=10, filter_memories=False, is_graph=False):
-        self.mem0_client = MemoryClient(
-            api_key=os.getenv("MEM0_API_KEY"),
-            org_id=os.getenv("MEM0_ORGANIZATION_ID"),
-            project_id=os.getenv("MEM0_PROJECT_ID"),
-        )
+        chroma_path = os.path.abspath(os.getenv("CHROMA_PATH", "./chroma"))
+        os.makedirs(chroma_path, exist_ok=True)
+        self.is_graph = is_graph
+
+        config = DEFAULT_CONFIG.copy()
+        if not self.is_graph:
+            config.pop("graph_store", None)  
+
+        self.mem0 = Memory.from_config(config)
+
         self.top_k = top_k
-        self.openai_client = OpenAI()
+        self.openai_client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL"), api_key=os.getenv("OPENAI_API_KEY"))
         self.results = defaultdict(list)
         self.output_path = output_path
         self.filter_memories = filter_memories
-        self.is_graph = is_graph
 
-        if self.is_graph:
-            self.ANSWER_PROMPT = ANSWER_PROMPT_GRAPH
-        else:
-            self.ANSWER_PROMPT = ANSWER_PROMPT
+        self.ANSWER_PROMPT = ANSWER_PROMPT_GRAPH if self.is_graph else ANSWER_PROMPT
 
     def search_memory(self, user_id, query, max_retries=3, retry_delay=1):
         start_time = time.time()
         retries = 0
         while retries < max_retries:
             try:
-                if self.is_graph:
-                    print("Searching with graph")
-                    memories = self.mem0_client.search(
-                        query,
-                        filters = {"user_id": user_id},
-                        top_k=self.top_k,
-                        filter_memories=self.filter_memories,
-                        enable_graph=True,
-                        output_format="v1.1",
-                    )
-                else:
-                    memories = self.mem0_client.search(
-                        query, filters={"user_id":user_id}, top_k=self.top_k, filter_memories=self.filter_memories
-                    )
+                memories = self.mem0.search(
+                    query,
+                    filters={"user_id": user_id},
+                    top_k=self.top_k,
+                    filter_memories=self.filter_memories,
+                    enable_graph=self.is_graph,
+                    output_format="v1.1",
+                )
                 break
-            except Exception as e:
-                print("Retrying...")
+            except Exception:
                 retries += 1
                 if retries >= max_retries:
-                    raise e
+                    raise
                 time.sleep(retry_delay)
 
         end_time = time.time()
-        if not self.is_graph:
-            semantic_memories = [
-                {
-                    "memory": memory["memory"],
-                    "timestamp": memory["metadata"]["timestamp"],
-                    "score": round(memory["score"], 2),
-                }
-                for memory in memories["results"]
-            ]
-            graph_memories = None
-        else:
-            semantic_memories = [
-                {
-                    "memory": memory["memory"],
-                    "timestamp": memory["metadata"]["timestamp"],
-                    "score": round(memory["score"], 2),
-                }
-                for memory in memories["results"]
-            ]
-            graph_memories = [
-                {"source": relation["source"], "relationship": relation["relationship"], "target": relation["target"]}
-                for relation in memories["relations"]
-            ]
+        semantic_memories = [
+            {
+                "memory": memory["memory"],
+                "timestamp": memory["metadata"].get("timestamp"),
+                "score": round(memory["score"], 2),
+            }
+            for memory in memories["results"]
+        ]
+        graph_memories = memories.get("graph_results") if self.is_graph else None
         return semantic_memories, graph_memories, end_time - start_time
 
     def answer_question(self, speaker_1_user_id, speaker_2_user_id, question, answer, category):
@@ -102,10 +108,10 @@ class MemorySearch:
         answer_prompt = template.render(
             speaker_1_user_id=speaker_1_user_id.split("_")[0],
             speaker_2_user_id=speaker_2_user_id.split("_")[0],
-            speaker_1_memories=json.dumps(search_1_memory, indent=4),
-            speaker_2_memories=json.dumps(search_2_memory, indent=4),
-            speaker_1_graph_memories=json.dumps(speaker_1_graph_memories, indent=4),
-            speaker_2_graph_memories=json.dumps(speaker_2_graph_memories, indent=4),
+            speaker_1_memories=json.dumps(search_1_memory, indent=4, ensure_ascii=False),
+            speaker_2_memories=json.dumps(search_2_memory, indent=4, ensure_ascii=False),
+            speaker_1_graph_memories=json.dumps(speaker_1_graph_memories, indent=4, ensure_ascii=False),
+            speaker_2_graph_memories=json.dumps(speaker_2_graph_memories, indent=4, ensure_ascii=False),
             question=question,
         )
 
@@ -162,14 +168,13 @@ class MemorySearch:
             "response_time": response_time,
         }
 
-        # Save results after each question is processed
-        with open(self.output_path, "w") as f:
-            json.dump(self.results, f, indent=4)
+        with open(self.output_path, "w", encoding="utf-8") as f:
+            json.dump(self.results, f, indent=4, ensure_ascii=False)
 
         return result
 
     def process_data_file(self, file_path):
-        with open(file_path, "r") as f:
+        with open(file_path, "r", encoding="utf-8") as f:
             data = json.load(f)
 
         for idx, item in tqdm(enumerate(data), total=len(data), desc="Processing conversations"):
@@ -187,20 +192,17 @@ class MemorySearch:
                 result = self.process_question(question_item, speaker_a_user_id, speaker_b_user_id)
                 self.results[idx].append(result)
 
-                # Save results after each question is processed
-                with open(self.output_path, "w") as f:
-                    json.dump(self.results, f, indent=4)
+                with open(self.output_path, "w", encoding="utf-8") as f:
+                    json.dump(self.results, f, indent=4, ensure_ascii=False)
 
-        # Final save at the end
-        with open(self.output_path, "w") as f:
-            json.dump(self.results, f, indent=4)
+        with open(self.output_path, "w", encoding="utf-8") as f:
+            json.dump(self.results, f, indent=4, ensure_ascii=False)
 
     def process_questions_parallel(self, qa_list, speaker_a_user_id, speaker_b_user_id, max_workers=1):
         def process_single_question(val):
             result = self.process_question(val, speaker_a_user_id, speaker_b_user_id)
-            # Save results after each question is processed
-            with open(self.output_path, "w") as f:
-                json.dump(self.results, f, indent=4)
+            with open(self.output_path, "w", encoding="utf-8") as f:
+                json.dump(self.results, f, indent=4, ensure_ascii=False)
             return result
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -208,8 +210,7 @@ class MemorySearch:
                 tqdm(executor.map(process_single_question, qa_list), total=len(qa_list), desc="Answering Questions")
             )
 
-        # Final save at the end
-        with open(self.output_path, "w") as f:
-            json.dump(self.results, f, indent=4)
+        with open(self.output_path, "w", encoding="utf-8") as f:
+            json.dump(self.results, f, indent=4, ensure_ascii=False)
 
         return results

@@ -7,12 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from mem0 import MemoryClient
+from mem0 import Memory
 
 load_dotenv()
 
-
-# Update custom instructions
 custom_instructions = """
 Generate personal memories that follow these guidelines:
 
@@ -42,40 +40,68 @@ Generate personal memories that follow these guidelines:
 """
 
 
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+MODEL = os.environ.get("MODEL")
+EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL")
+HISTORY_DB_PATH = os.environ.get("HISTORY_DB_PATH", "/app/history/history.db")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CHROMA_PATH = os.path.abspath(os.environ.get("CHROMA_PATH", os.path.join(BASE_DIR, "../chroma")))
+os.makedirs(CHROMA_PATH, exist_ok=True)
+CHROMA_COLLECTION = os.environ.get("CHROMA_COLLECTION", "memories")
+
+DEFAULT_CONFIG = {
+    "version": "v1.1",
+    "vector_store": {
+        "provider": "chroma",
+        "config": {
+            "path": CHROMA_PATH,
+            "collection_name": CHROMA_COLLECTION,
+        },
+    },
+    "graph_store": None,
+    "llm": {"provider": "openai", "config": {"api_key": OPENAI_API_KEY, "temperature": 0.2, "model": MODEL}},
+    "embedder": {"provider": "openai", "config": {"api_key": OPENAI_API_KEY, "model": EMBEDDING_MODEL}},
+    "history_db_path": HISTORY_DB_PATH,
+}
+
 class MemoryADD:
     def __init__(self, data_path=None, batch_size=2, is_graph=False):
-        self.mem0_client = MemoryClient(
-            api_key=os.getenv("MEM0_API_KEY"),
-            org_id=os.getenv("MEM0_ORGANIZATION_ID"),
-            project_id=os.getenv("MEM0_PROJECT_ID"),
-        )
+        chroma_path = os.path.abspath(os.getenv("CHROMA_PATH", "./chroma"))
+        os.makedirs(chroma_path, exist_ok=True)
+        self.is_graph = is_graph
 
-        self.mem0_client.update_project(custom_instructions=custom_instructions)
+        config = DEFAULT_CONFIG.copy()
+        if not self.is_graph:
+            config.pop("graph_store", None)  
+
+        self.mem0 = Memory.from_config(config)
+
         self.batch_size = batch_size
         self.data_path = data_path
         self.data = None
-        self.is_graph = is_graph
         if data_path:
             self.load_data()
 
     def load_data(self):
-        with open(self.data_path, "r") as f:
+        with open(self.data_path, "r", encoding="utf-8") as f:
             self.data = json.load(f)
         return self.data
 
     def add_memory(self, user_id, message, metadata, retries=3):
         for attempt in range(retries):
             try:
-                _ = self.mem0_client.add(
-                    message, user_id=user_id, version="v2", metadata=metadata, enable_graph=self.is_graph
+                self.mem0.add(
+                    message,
+                    user_id=user_id,
+                    metadata=metadata,
                 )
                 return
-            except Exception as e:
+            except Exception:
                 if attempt < retries - 1:
-                    time.sleep(1)  # Wait before retrying
-                    continue
+                    time.sleep(1)
                 else:
-                    raise e
+                    raise
 
     def add_memories_for_speaker(self, speaker, messages, timestamp, desc):
         for i in tqdm(range(0, len(messages), self.batch_size), desc=desc):
@@ -90,9 +116,8 @@ class MemoryADD:
         speaker_a_user_id = f"{speaker_a}_{idx}"
         speaker_b_user_id = f"{speaker_b}_{idx}"
 
-        # delete all memories for the two users
-        self.mem0_client.delete_all(user_id=speaker_a_user_id)
-        self.mem0_client.delete_all(user_id=speaker_b_user_id)
+        self.mem0.delete_all(user_id=speaker_a_user_id)
+        self.mem0.delete_all(user_id=speaker_b_user_id)
 
         for key in conversation.keys():
             if key in ["speaker_a", "speaker_b"] or "date" in key or "timestamp" in key:
@@ -114,7 +139,6 @@ class MemoryADD:
                 else:
                     raise ValueError(f"Unknown speaker: {chat['speaker']}")
 
-            # add memories for the two users on different threads
             thread_a = threading.Thread(
                 target=self.add_memories_for_speaker,
                 args=(speaker_a_user_id, messages, timestamp, "Adding Memories for Speaker A"),
@@ -136,6 +160,5 @@ class MemoryADD:
             raise ValueError("No data loaded. Please set data_path and call load_data() first.")
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = [executor.submit(self.process_conversation, item, idx) for idx, item in enumerate(self.data)]
-
             for future in futures:
                 future.result()
